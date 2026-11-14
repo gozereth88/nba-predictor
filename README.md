@@ -32,4 +32,5 @@ git add data_cache && git commit -m "Refresh data snapshot" && git push
 - `data_loader.py`: fetching, caching, CDN backfill, feature engineering
 - `models.py`: game and prop models, backtest, bankroll simulation, betting math
 - `test_pipeline.py`: end-to-end check
-- `refresh_data.py`: refreshes the bundled snapshot
+- `refresh_data.py`: refreshes the bundled data snapshot and retrains the pre-trained models in `model_cache/` (commit both folders)
+- `model_store.py`: loads the pre-trained models so cloud cold starts skip training

@@ -6,6 +6,14 @@ Run:  streamlit run app.py
 
 from __future__ import annotations
 
+import os
+
+# Cloud containers often report the host's CPU count (dozens) while only ~1-2
+# cores are usable; OpenMP then oversubscribes and scikit-learn training crawls.
+# Cap the thread pools before numpy / scikit-learn load.
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "2")
+
 from datetime import date
 
 import numpy as np
@@ -14,6 +22,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import data_loader as dl
+import model_store
 import models as md
 
 st.set_page_config(page_title="NBA Edge Lab", page_icon="🏀", layout="wide")
@@ -92,12 +101,18 @@ TEAMS = dl.team_lookup()
 # --------------------------------------------------------------------------- #
 @st.cache_resource(ttl=3600 * 6, show_spinner=False)
 def get_game_models(seasons: tuple[str, ...], cutoff: date) -> md.GameModels:
+    saved = model_store.load("game", seasons, cutoff)
+    if saved is not None:
+        return saved
     _, gm = dl.build_game_dataset(seasons, None)
     return md.train_game_models(gm, cutoff=pd.Timestamp(cutoff))
 
 
 @st.cache_resource(ttl=3600 * 6, show_spinner=False)
 def get_prop_models(seasons: tuple[str, ...], cutoff: date) -> dict:
+    saved = model_store.load("prop", seasons, cutoff)
+    if saved is not None:
+        return saved
     pdata = dl.build_player_dataset(seasons, None)
     return md.train_prop_models(pdata, cutoff=pd.Timestamp(cutoff))
 

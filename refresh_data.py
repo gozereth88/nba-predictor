@@ -1,15 +1,16 @@
 """
 Refresh the bundled data snapshot from stats.nba.com (run on your own machine,
-since stats.nba.com usually blocks cloud servers), then commit data_cache/.
+since stats.nba.com usually blocks cloud servers), then retrain the bundled models and commit data_cache/ + model_cache/.
 
     .venv/bin/python refresh_data.py
-    git add data_cache && git commit -m "Refresh data snapshot" && git push
+    git add data_cache model_cache && git commit -m "Refresh data snapshot" && git push
 """
 import warnings
 
 warnings.filterwarnings("ignore")
 
 import data_loader as dl
+import model_store
 
 seasons = tuple(dl.get_seasons(3))
 dl.clear_disk_cache(current_only=True)   # mark current season expired
@@ -20,4 +21,5 @@ for s in seasons:
     dl._fetch_player_positions(s)
 if not dl.stats_api_available():
     raise SystemExit("stats.nba.com was unreachable — snapshot NOT refreshed.")
-print("Snapshot refreshed. Commit data_cache/ and push to redeploy.")
+model_store.build_bundle()
+print("Snapshot and models refreshed. Commit data_cache/ and model_cache/, then push to redeploy.")
