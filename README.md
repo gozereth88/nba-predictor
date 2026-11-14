@@ -23,7 +23,7 @@ fast):
 
 ```bash
 .venv/bin/python refresh_data.py
-git add data_cache && git commit -m "Refresh data snapshot" && git push
+git add data_cache model_cache && git commit -m "Refresh data and models" && git push
 ```
 
 ## Files
