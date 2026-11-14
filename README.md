@@ -34,4 +34,4 @@ git add data_cache model_cache && git commit -m "Refresh data and models" && git
 - `test_pipeline.py`: end-to-end check
 - `refresh_data.py`: refreshes the bundled data snapshot and retrains the pre-trained models in `model_cache/` (commit both folders)
 - `model_store.py`: loads the pre-trained models so cloud cold starts skip training
-- `injuries.py`: missing players. History is derived from box scores; upcoming games use the ESPN injury feed plus sidebar overrides
+- `injuries.py`: missing players. History is derived from box scores; upcoming games use the ESPN injury feed plus sidebar overrides.
