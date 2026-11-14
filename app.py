@@ -22,6 +22,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import data_loader as dl
+import injuries as inj
 import model_store
 import models as md
 
@@ -74,6 +75,7 @@ with st.sidebar:
     )
     st.divider()
     slate_date = st.date_input("Slate date", value=dl._nba_today())
+    injury_box = st.container()
     st.markdown("**Bankroll settings**")
     bankroll = st.number_input("Bankroll ($)", min_value=10.0, value=1000.0, step=50.0)
     kelly_mult = st.select_slider(
@@ -104,7 +106,7 @@ def get_game_models(seasons: tuple[str, ...], cutoff: date) -> md.GameModels:
     saved = model_store.load("game", seasons, cutoff)
     if saved is not None:
         return saved
-    _, gm = dl.build_game_dataset(seasons, None)
+    gm = dl.game_matrix_with_absences(seasons)
     return md.train_game_models(gm, cutoff=pd.Timestamp(cutoff))
 
 
@@ -123,14 +125,16 @@ def load_everything():
         schedule = dl.load_schedule(slate_date)
         status.update(label=f"Loading team game logs ({', '.join(SEASONS)})…")
         _, gm = dl.build_game_dataset(SEASONS, schedule)
-        status.update(label="Training game models…")
+        status.update(label="Loading player data…")
+        pdata = dl.build_player_dataset(SEASONS, schedule)
+        status.update(label="Loading models…")
         gmods = get_game_models(SEASONS, slate_date)
         status.update(label="Ready", state="complete")
-    return schedule, gm, gmods
+    return schedule, gm, pdata, gmods
 
 
 try:
-    schedule, game_matrix, game_models = load_everything()
+    schedule, game_matrix, player_data, game_models = load_everything()
 except Exception as err:  # most commonly a stats.nba.com timeout
     st.error(
         "Couldn't reach stats.nba.com. It occasionally throttles or times out — "
@@ -145,6 +149,53 @@ if not _fresh["stats_api_ok"]:
         "⚠️ stats.nba.com isn't reachable from this server (common on cloud hosts). "
         "Using the bundled data snapshot, with games since then rebuilt from NBA CDN box scores."
     )
+
+# --------------------------------------------------------------------------- #
+# Injuries: report for upcoming games, actual absentees for games already played
+# --------------------------------------------------------------------------- #
+slate_players = player_data[player_data["GAME_ID"].isin(schedule["GAME_ID"])]
+future_players = slate_players[slate_players["IS_FUTURE"] == 1]
+try:
+    _report_raw = inj.fetch_injury_report()
+    report_error = None
+except Exception as err:   # feed down or blocked: models still run, just without the report
+    _report_raw = pd.DataFrame(columns=["TEAM_NAME", "PLAYER_NAME", "STATUS", "RETURN_DATE", "COMMENT", "UPDATED"])
+    report_error = str(err)
+_cur = player_data[player_data["SEASON"] == SEASONS[-1]]
+_roster = (pd.concat([_cur, future_players]).sort_values("GAME_DATE")
+           .drop_duplicates("PLAYER_ID", keep="last")[["PLAYER_ID", "PLAYER_NAME", "TEAM_ID"]])
+report = inj.match_report(_report_raw, _roster, TEAMS)
+report_out = inj.report_out_ids(report, slate_date)
+gtd_ids = set(report.loc[report["STATUS"] == "Day-To-Day", "PLAYER_ID"].dropna().astype(int))
+
+_fp_names = future_players.drop_duplicates("PLAYER_ID").sort_values("MIN_R10", ascending=False)
+_name_of = dict(zip(_fp_names["PLAYER_ID"], _fp_names["PLAYER_NAME"] + " (" + _fp_names["TEAM_ABBREVIATION"] + ")"))
+with injury_box:
+    with st.expander("🩹 Injuries", expanded=False):
+        if future_players.empty:
+            st.caption("All games on this date are finished: the models use who actually missed each game.")
+            manual_out, manual_in = [], []
+        else:
+            if report_error:
+                st.caption("⚠️ ESPN injury report unavailable right now — add absences manually below.")
+            else:
+                n_slate_out = len(report_out & set(future_players["PLAYER_ID"]))
+                st.caption(f"ESPN injury report: {n_slate_out} player(s) on this slate ruled out.")
+            reported = [p for p in _name_of if p in report_out]
+            manual_out = st.multiselect("Also rule out", [p for p in _name_of if p not in report_out],
+                                        format_func=_name_of.get, help="Late scratches, rest days, news the report hasn't picked up.")
+            manual_in = st.multiselect("Override: actually playing", reported, format_func=_name_of.get)
+out_ids = (report_out | set(manual_out)) - set(manual_in)
+
+upcoming_abs = inj.upcoming_absences(future_players, out_ids)
+hist_abs, hist_team_out = dl.build_absences(SEASONS)
+team_out_all = pd.concat([hist_team_out, inj.team_out_features(upcoming_abs)], ignore_index=True)
+game_matrix = inj.add_game_out_features(game_matrix, team_out_all)
+player_data = pd.concat([
+    player_data[player_data["IS_FUTURE"] == 0],
+    dl.add_player_out_features(player_data[player_data["IS_FUTURE"] == 1], inj.team_out_features(upcoming_abs)),
+], ignore_index=True)
+slate_absences = pd.concat([hist_abs[hist_abs["GAME_ID"].isin(schedule["GAME_ID"])], upcoming_abs], ignore_index=True)
 
 slate = md.predict_games(game_models, game_matrix[game_matrix["GAME_ID"].isin(schedule["GAME_ID"])])
 slate = slate.merge(schedule[["GAME_ID", "STATUS"]], on="GAME_ID", how="left")
@@ -260,6 +311,25 @@ def value_table(rows: list[dict]):
 # =========================================================================== #
 # PAGE 1 — Today's slate
 # =========================================================================== #
+def injury_lines(g: pd.Series) -> list[str]:
+    """Missing regulars per team (and game-time decisions) for one slate game."""
+    out = []
+    played = not pd.isna(g.get("H_PTS"))
+    for tid, abbr in ((g["A_TEAM_ID"], g["A_TEAM_ABBREVIATION"]), (g["H_TEAM_ID"], g["H_TEAM_ABBREVIATION"])):
+        ab = slate_absences[(slate_absences["GAME_ID"] == g["GAME_ID"]) & (slate_absences["TEAM_ID"] == tid)]
+        ab = ab.sort_values("F_GMSC", ascending=False)
+        if len(ab):
+            names = ", ".join(f"{n} ({m:.0f} min)" for n, m in zip(ab["PLAYER_NAME"], ab["F_MIN"]))
+            out.append(f"🩹 {abbr} {'missed' if played else 'without'}: {names}")
+        if not played:
+            gtd = future_players[(future_players["GAME_ID"] == g["GAME_ID"]) & (future_players["TEAM_ID"] == tid)
+                                 & future_players["PLAYER_ID"].isin(gtd_ids - out_ids)
+                                 & (future_players["MIN_R10"] >= inj.MIN_REGULAR)]
+            if len(gtd):
+                out.append(f"⚠️ {abbr} game-time decision: {', '.join(gtd['PLAYER_NAME'])} (counted as playing)")
+    return out
+
+
 def page_slate():
     st.title("Today's Slate & Game Predictions")
     st.caption(f"{slate_date:%A, %B %d, %Y} · seasons used: {', '.join(SEASONS)}")
@@ -307,6 +377,8 @@ def page_slate():
                 st.markdown("**Key matchup factors**")
                 for e in matchup_edges(g):
                     st.markdown(f"- {e}")
+                for line in injury_lines(g):
+                    st.markdown(f"- {line}")
 
             with st.expander(f"💰 +EV odds calculator — {a} @ {h}"):
                 o1, o2, o3 = st.columns(3)
@@ -364,8 +436,8 @@ def page_props():
         st.info("No games on this date — pick a date with games in the sidebar.")
         return
 
-    with st.spinner("Building player features & training prop models (first run takes ~1 min)…"):
-        pdata = dl.build_player_dataset(SEASONS, schedule)
+    with st.spinner("Loading prop models…"):
+        pdata = player_data
         prop_models = get_prop_models(SEASONS, slate_date)
 
     games = {
@@ -378,8 +450,11 @@ def page_props():
     if rows.empty:
         st.warning("No player data available for this game yet.")
         return
-    rows = rows.sort_values("MIN_R10", ascending=False)
-    rows["label"] = rows["PLAYER_NAME"] + " (" + rows["TEAM_ABBREVIATION"] + ")"
+    rows["IS_OUT"] = rows["PLAYER_ID"].isin(out_ids) & (rows["IS_FUTURE"] == 1)
+    rows = rows.sort_values(["IS_OUT", "MIN_R10"], ascending=[True, False])
+    tag = np.where(rows["IS_OUT"], " · 🚫 OUT",
+                   np.where(rows["PLAYER_ID"].isin(gtd_ids) & (rows["IS_FUTURE"] == 1), " · ⚠️ GTD", ""))
+    rows["label"] = rows["PLAYER_NAME"] + " (" + rows["TEAM_ABBREVIATION"] + ")" + tag
     with c2:
         pid = st.selectbox(
             "Player", rows["PLAYER_ID"].tolist(),
@@ -387,6 +462,12 @@ def page_props():
         )
     row = rows[rows["PLAYER_ID"] == pid].head(1)
     r = row.iloc[0]
+    if r["IS_OUT"]:
+        st.error(f"{r['PLAYER_NAME']} is ruled out for this game. The projection below is what he'd "
+                 "produce if he played; his teammates' projections already account for his absence.")
+    elif r["PLAYER_ID"] in gtd_ids and r["IS_FUTURE"] == 1:
+        note = report.loc[report["PLAYER_ID"] == r["PLAYER_ID"], "COMMENT"]
+        st.warning(f"Game-time decision. {note.iloc[0] if len(note) else ''}")
     proj = md.predict_player(prop_models, row)
 
     opp = team_name(r["OPP_TEAM_ID"])
@@ -406,7 +487,9 @@ def page_props():
         f"<span class='pill'>Usage L10 {r['USG_R10']:.1f}%</span>"
         f"<span class='pill'>Opp DRtg L10 {r['OPP_DRTG_R10']:.1f}</span>"
         f"<span class='pill'>Opp pace L10 {r['OPP_PACE_R10']:.1f}</span>"
-        f"<span class='pill'>Rest {r['REST_DAYS']:.0f}d{' · B2B' if r['B2B'] else ''}</span>",
+        f"<span class='pill'>Rest {r['REST_DAYS']:.0f}d{' · B2B' if r['B2B'] else ''}</span>"
+        + (f"<span class='pill'>Teammates out: {r['TM_OUT_MIN']:.0f} min / {r['TM_OUT_PTS']:.0f} pts per game</span>"
+           if r.get("TM_OUT_MIN", 0) > 0 else ""),
         unsafe_allow_html=True,
     )
 
@@ -479,8 +562,8 @@ def page_props():
         )
         st.dataframe(row[prop_models[stat].features].T.rename(columns={row.index[0]: "value"}),
                      width="stretch")
-    st.caption("Projections assume the player plays a normal role. Injury/rest news is not in the data — "
-               "always check the latest injury report before betting.")
+    st.caption("Projections account for teammates and opponents ruled out on the ESPN injury report "
+               "(plus your overrides in the sidebar). Check late news before betting: lineups change close to tip-off.")
 
 
 # =========================================================================== #

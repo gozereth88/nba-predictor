@@ -60,8 +60,7 @@ def build_bundle() -> None:
 
     seasons = tuple(dl.get_seasons(3))
     cutoff = dl._nba_today()
-    _, gm = dl.build_game_dataset(seasons, None)
-    gmods = md.train_game_models(gm, cutoff=pd.Timestamp(cutoff))
+    gmods = md.train_game_models(dl.game_matrix_with_absences(seasons), cutoff=pd.Timestamp(cutoff))
     print("saved", save("game", gmods, seasons, cutoff))
     pm = md.train_prop_models(dl.build_player_dataset(seasons, None), cutoff=pd.Timestamp(cutoff))
     print("saved", save("prop", pm, seasons, cutoff))

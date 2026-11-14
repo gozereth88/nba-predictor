@@ -31,7 +31,7 @@ tf, gm = dl.build_game_dataset(seasons, sched)
 print(f"   team-games: {len(tf):,} · games: {len(gm):,} · future: {int(gm['IS_FUTURE'].sum())}  ({time.time()-t:.1f}s)")
 
 t = step("Train game models")
-gmods = md.train_game_models(dl.build_game_dataset(seasons, None)[1])
+gmods = md.train_game_models(dl.game_matrix_with_absences(seasons))
 m = gmods.metrics
 print(f"   acc {m['accuracy']:.3f} (Elo {m['elo_accuracy']:.3f}) · Brier {m['brier']:.4f} (Elo {m['elo_brier']:.4f})"
       f" · AUC {m['auc']:.3f} · margin MAE {m['margin_mae']:.2f} · total MAE {m['total_mae']:.2f}  ({time.time()-t:.1f}s)")

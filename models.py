@@ -30,6 +30,11 @@ TEST_FRACTION = 0.25
 # Final win probability = (1-w) * gradient boosting + w * Elo. A light Elo
 # prior measurably improves calibration (Brier) on the out-of-sample window.
 ELO_BLEND_WEIGHT = 0.4
+# Missing players, used when the game matrix carries H_/A_ OUT_* columns.
+# Elo points per point of missing Game Score: the backtest margin slope is
+# ~0.15 pts per Game Score point, x ~28 Elo per point of margin, shrunk a bit.
+ELO_PER_OUT_GMSC = 3.5
+OUT_GAME_FEATURES = ["H_OUT_GMSC", "A_OUT_GMSC", "D_OUT_GMSC", "H_OUT_MIN", "A_OUT_MIN"]
 
 
 # =========================================================================== #
@@ -162,6 +167,22 @@ def blend_with_elo(p_model, p_elo, w: float = ELO_BLEND_WEIGHT):
     return (1 - w) * np.asarray(p_model) + w * np.asarray(p_elo)
 
 
+def with_out_features(gm: pd.DataFrame) -> pd.DataFrame:
+    """Add D_OUT_GMSC when OUT_* columns are present."""
+    if "H_OUT_GMSC" in gm.columns:
+        gm = gm.assign(D_OUT_GMSC=gm["H_OUT_GMSC"] - gm["A_OUT_GMSC"])
+    return gm
+
+
+def elo_prob_adjusted(gm: pd.DataFrame) -> np.ndarray:
+    """Elo home win probability, shifted for missing players when known."""
+    p = np.clip(gm["ELO_PROB"].to_numpy(dtype=float), 1e-6, 1 - 1e-6)
+    if "D_OUT_GMSC" not in gm.columns:
+        return p
+    diff = -400 * np.log10(1 / p - 1) - ELO_PER_OUT_GMSC * gm["D_OUT_GMSC"].to_numpy(dtype=float)
+    return 1 / (1 + 10 ** (-diff / 400))
+
+
 def _chrono_split(df: pd.DataFrame, frac: float = TEST_FRACTION):
     df = df.sort_values(["GAME_DATE", "GAME_ID"]).reset_index(drop=True)
     cut = int(len(df) * (1 - frac))
@@ -177,12 +198,13 @@ def train_game_models(
     2) Refit on all completed games before `cutoff` for live predictions, so a
        past slate is never predicted by a model that saw its results.
     """
+    game_matrix = with_out_features(game_matrix)
     done = game_matrix[game_matrix["HOME_WIN"].notna()].copy()
     if cutoff is not None:
         done = done[done["GAME_DATE"] < pd.Timestamp(cutoff)]
     # Skip each team's first couple of games of a season: features are too thin
     done = done[(done["H_GAMES_PLAYED"] >= 2) & (done["A_GAMES_PLAYED"] >= 2)]
-    feats = GAME_FEATURES
+    feats = list(GAME_FEATURES) + (OUT_GAME_FEATURES if "D_OUT_GMSC" in done.columns else [])
     train, test = _chrono_split(done)
 
     clf, mreg, treg = _clf(), _reg(), _reg()
@@ -191,12 +213,17 @@ def train_game_models(
     treg.fit(train[feats], train["TOTAL"])
 
     p_gb = clf.predict_proba(test[feats])[:, 1]
-    p = blend_with_elo(p_gb, test["ELO_PROB"])
+    p = blend_with_elo(p_gb, elo_prob_adjusted(test))
 
     # "Market" proxy for the ROI simulation: Elo re-calibrated (Platt scaling)
     # on the training window so it carries no systematic home/away bias.
-    mkt = LogisticRegression().fit(_logit(train["ELO_PROB"]), train["HOME_WIN"].astype(int))
-    p_mkt = mkt.predict_proba(_logit(test["ELO_PROB"]))[:, 1]
+    # When missing-player data is available the market knows it too (books move
+    # on injury news), so the proxy gets the same information.
+    def mkt_X(d):
+        X = _logit(d["ELO_PROB"])
+        return np.hstack([X, d[["D_OUT_GMSC"]].to_numpy()]) if "D_OUT_GMSC" in d.columns else X
+    mkt = LogisticRegression().fit(mkt_X(train), train["HOME_WIN"].astype(int))
+    p_mkt = mkt.predict_proba(mkt_X(test))[:, 1]
     m_pred = mreg.predict(test[feats])
     t_pred = treg.predict(test[feats])
     y = test["HOME_WIN"].astype(int).values
@@ -259,10 +286,13 @@ def train_game_models(
 def predict_games(models: GameModels, game_rows: pd.DataFrame) -> pd.DataFrame:
     if game_rows.empty:
         return game_rows.assign(P_HOME=[], PRED_MARGIN=[], PRED_TOTAL=[], PRED_HOME_PTS=[], PRED_AWAY_PTS=[])
-    X = game_rows[models.features]
-    out = game_rows.copy()
+    out = with_out_features(game_rows)
+    for c in models.features:          # model trained with OUT_* but rows lack them
+        if c not in out.columns:
+            out[c] = 0.0
+    X = out[models.features]
     out["P_HOME_GB"] = models.win_clf.predict_proba(X)[:, 1]
-    out["P_HOME"] = blend_with_elo(out["P_HOME_GB"], out["ELO_PROB"])
+    out["P_HOME"] = blend_with_elo(out["P_HOME_GB"], elo_prob_adjusted(out))
     out["PRED_MARGIN"] = models.margin_reg.predict(X)
     out["PRED_TOTAL"] = models.total_reg.predict(X)
     out["PRED_HOME_PTS"] = (out["PRED_TOTAL"] + out["PRED_MARGIN"]) / 2

@@ -32,6 +32,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
+import injuries as inj
+
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
@@ -837,18 +839,14 @@ def add_future_player_games(pl: pd.DataFrame, schedule: pd.DataFrame, season: st
 
 
 @st.cache_data(ttl=3600 * 3, show_spinner=False)
-def build_player_dataset(seasons: tuple[str, ...], schedule: pd.DataFrame | None = None) -> pd.DataFrame:
-    """
-    One row per player-game with pre-game features:
-      rolling 5/10 means of PTS/REB/AST/FG3M/MIN/USG, minutes trend, rolling std,
-      rest, home/away, opponent DRtg & pace, opponent positional defense.
-    """
+def completed_player_games(seasons: tuple[str, ...]) -> pd.DataFrame:
+    """Completed player-games with opponent id, usage rate, PRA and Game Score."""
     player_logs = load_player_logs(seasons)
-    tf, _ = build_game_dataset(seasons, schedule)
+    tf, _ = build_game_dataset(seasons, None)
 
     pl = player_logs.copy()
     pl["HOME"] = (~pl["MATCHUP"].str.contains("@")).astype(int)
-    for c in PROP_STATS + ["FGA", "FTA", "TOV", "MIN"]:
+    for c in PROP_STATS + ["FGA", "FTA", "TOV", "MIN", "FGM", "STL", "BLK"]:
         pl[c] = pd.to_numeric(pl[c], errors="coerce")
 
     # Opponent id from the team log
@@ -858,13 +856,58 @@ def build_player_dataset(seasons: tuple[str, ...], schedule: pd.DataFrame | None
 
     pl["USG"] = _usage_rate(pl, tf[tf["IS_FUTURE"] == 0])
     pl["PRA"] = pl["PTS"] + pl["REB"] + pl["AST"]
+    pl["GMSC"] = inj.game_score(pl)
+    return pl
+
+
+@st.cache_data(ttl=3600 * 3, show_spinner=False)
+def build_absences(seasons: tuple[str, ...]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Historical missing regulars -> (one row per absence, per-team OUT_* features)."""
+    tf, _ = build_game_dataset(seasons, None)
+    ab = inj.historical_absences(completed_player_games(seasons), tf[tf["IS_FUTURE"] == 0])
+    return ab, inj.team_out_features(ab)
+
+
+def game_matrix_with_absences(seasons: tuple[str, ...]) -> pd.DataFrame:
+    """Completed-games matrix plus H_/A_ OUT_* features, for model training."""
+    _, gm = build_game_dataset(seasons, None)
+    return inj.add_game_out_features(gm, build_absences(seasons)[1])
+
+
+def add_player_out_features(pl: pd.DataFrame, team_out: pd.DataFrame) -> pd.DataFrame:
+    """Teammates missing (TM_OUT_*) and opponent players missing (OPP_OUT_GMSC) for each player row."""
+    pl = pl.drop(columns=[c for c in PLAYER_OUT_FEATURES if c in pl.columns])
+    tm = team_out.rename(columns={"OUT_MIN": "TM_OUT_MIN", "OUT_USG": "TM_OUT_USG", "OUT_PTS": "TM_OUT_PTS"})
+    pl = pl.merge(tm[["GAME_ID", "TEAM_ID", "TM_OUT_MIN", "TM_OUT_USG", "TM_OUT_PTS"]],
+                  on=["GAME_ID", "TEAM_ID"], how="left")
+    opp = team_out.rename(columns={"TEAM_ID": "OPP_TEAM_ID", "OUT_GMSC": "OPP_OUT_GMSC"})
+    pl = pl.merge(opp[["GAME_ID", "OPP_TEAM_ID", "OPP_OUT_GMSC"]], on=["GAME_ID", "OPP_TEAM_ID"], how="left")
+    for c in PLAYER_OUT_FEATURES:
+        pl[c] = pl[c].fillna(0.0)
+    return pl
+
+
+PLAYER_OUT_FEATURES = ["TM_OUT_MIN", "TM_OUT_USG", "TM_OUT_PTS", "OPP_OUT_GMSC"]
+
+
+@st.cache_data(ttl=3600 * 3, show_spinner=False)
+def build_player_dataset(seasons: tuple[str, ...], schedule: pd.DataFrame | None = None) -> pd.DataFrame:
+    """
+    One row per player-game with pre-game features:
+      rolling 5/10 means of PTS/REB/AST/FG3M/MIN/USG, minutes trend, rolling std,
+      rest, home/away, opponent DRtg & pace, opponent positional defense, and
+      teammates / opponents missing (historical games only; upcoming games get
+      theirs from the injury report at prediction time).
+    """
+    tf, _ = build_game_dataset(seasons, schedule)
+    pl = completed_player_games(seasons).copy()
 
     schedule = with_bridge_games(schedule, pl["GAME_DATE"].max())
     pl = add_future_player_games(pl, schedule, seasons[-1])
     pl = pl.sort_values(["PLAYER_ID", "GAME_DATE", "GAME_ID"]).reset_index(drop=True)
 
     g = pl.groupby(["PLAYER_ID", "SEASON"], group_keys=False)
-    roll_stats = PROP_STATS + ["PRA", "MIN", "USG"]
+    roll_stats = PROP_STATS + ["PRA", "MIN", "USG", "GMSC"]
     keys = [pl["PLAYER_ID"], pl["SEASON"]]
     for s in roll_stats:
         shifted = g[s].shift(1)
@@ -891,6 +934,7 @@ def build_player_dataset(seasons: tuple[str, ...], schedule: pd.DataFrame | None
 
     pl = pl.merge(_positional_defense(pl), on=["GAME_ID", "OPP_TEAM_ID", "POS_GROUP"], how="left")
     pl["POS_CODE"] = pl["POS_GROUP"].map({"G": 0, "F": 1, "C": 2}).fillna(1)
+    pl = add_player_out_features(pl, build_absences(seasons)[1])
     return pl.sort_values(["GAME_DATE", "GAME_ID"]).reset_index(drop=True)
 
 
@@ -900,7 +944,7 @@ def player_features_for(stat: str) -> list[str]:
         "USG_R5", "USG_R10", "USG_SZN", "USG_TREND",
         "REST_DAYS", "B2B", "HOME", "GP_SZN", "POS_CODE",
         "OPP_DRTG_R10", "OPP_DRTG_SZN", "OPP_PACE_R10", "TM_PACE_R10",
-    ]
+    ] + PLAYER_OUT_FEATURES
     own = [f"{stat}_R5", f"{stat}_R10", f"{stat}_SZN", f"{stat}_STD10"]
     if stat == "PRA":
         own += [f"{s}_R10" for s in ("PTS", "REB", "AST")]
